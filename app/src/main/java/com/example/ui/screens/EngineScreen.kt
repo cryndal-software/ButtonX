@@ -78,6 +78,7 @@ fun EngineScreen(
     onToggleGlobalHaptics: (Boolean) -> Unit,
     onScanDevices: () -> Unit,
     onToggleDevicePath: (String) -> Unit,
+    onToggleDirectCapture: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -411,11 +412,20 @@ fun EngineScreen(
                 SectionCard(
                     title = "Live Button Monitor",
                     icon = Icons.Rounded.Keyboard,
+                    trailing = {
+                        if (diagnostics.isDirectCaptureActive) {
+                            MonoBadge(
+                                text = diagnostics.directCaptureSource ?: "LIVE",
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    },
                 ) {
                     val last = diagnostics.lastLiveKey
                     if (last == null) {
                         Text(
-                            text = "Press any physical button (e.g., Volume Up/Down) to verify live key detection.",
+                            text = "Tap Listen via Root/Shizuku to capture ANY physical or OEM key (like Infinix Folax / AI button) across all /dev/input/event* nodes.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -433,7 +443,7 @@ fun EngineScreen(
                                     fontWeight = FontWeight.Bold,
                                 )
                                 Text(
-                                    text = "${last.evdevName} · code ${last.evdevCode} · ${last.devicePath}",
+                                    text = "${last.evdevName} · code ${last.evdevCode} · ${last.devicePath} · ${last.source}",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -446,6 +456,40 @@ fun EngineScreen(
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+                    }
+
+                    val rawLine = diagnostics.lastRawEventLine ?: serviceState.lastRawLine
+                    if (!rawLine.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = rawLine,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = onToggleDirectCapture,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("toggle_live_capture_button"),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(
+                            text = if (diagnostics.isDirectCaptureActive) "Stop Live Capture"
+                            else "Listen All Inputs (Root / Shizuku)",
+                            style = MaterialTheme.typography.labelLarge,
+                        )
                     }
                 }
             }

@@ -50,6 +50,7 @@ data class ServiceRuntimeState(
     val eventsProcessed: Long = 0,
     val wakeLocksUsed: Long = 0,
     val lastCapturedKey: CapturedKeyEvent? = null,
+    val lastRawLine: String? = null,
     val monitoredDevices: List<String> = emptyList(),
 )
 
@@ -320,7 +321,18 @@ class KeyMapperService : Service() {
         selectedDevices: Set<String>,
         backend: ActiveBackend,
     ) {
-        val parsed = EvdevParser.parseKeyLine(line, backend.label) ?: return
+        val defaultDevice = if (selectedDevices.size == 1) selectedDevices.first() else null
+        val parsed = EvdevParser.parseKeyLine(line, backend.label, defaultDevicePath = defaultDevice)
+        if (parsed == null) {
+            val trimmed = line.trim()
+            if (trimmed.contains("EV_KEY", ignoreCase = true) ||
+                trimmed.contains("could not", ignoreCase = true) ||
+                trimmed.contains("Permission denied", ignoreCase = true)
+            ) {
+                _runtimeState.update { it.copy(lastRawLine = trimmed.take(120)) }
+            }
+            return
+        }
         if (selectedDevices.size > 1 && parsed.devicePath !in selectedDevices) return
 
         val screenOn = powerManager.isInteractive
@@ -332,6 +344,7 @@ class KeyMapperService : Service() {
             it.copy(
                 eventsProcessed = it.eventsProcessed + 1,
                 lastCapturedKey = parsed,
+                lastRawLine = line.trim().take(120),
             )
         }
         app.emitCapturedKey(parsed)

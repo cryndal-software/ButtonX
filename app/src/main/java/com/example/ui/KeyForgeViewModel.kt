@@ -34,12 +34,14 @@ import com.example.service.KeyMapperService
 import com.example.service.ServiceRuntimeState
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -64,6 +66,9 @@ data class DiagnosticUiState(
     val deviceScanMessage: String? = null,
     val installedApps: List<InstalledAppInfo> = emptyList(),
     val lastLiveKey: CapturedKeyEvent? = null,
+    val lastRawEventLine: String? = null,
+    val isDirectCaptureActive: Boolean = false,
+    val directCaptureSource: String? = null,
     val feedbackBanner: String? = null,
 )
 
@@ -102,6 +107,10 @@ class KeyForgeViewModel(application: Application) : AndroidViewModel(application
     private val _updateState = MutableStateFlow(UpdateUiState())
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
 
+    private var directCaptureJob: Job? = null
+    private var directCaptureProcess: Process? = null
+    private var directShizukuStream: com.example.engine.PrivilegeManager.ShizukuRemoteStream? = null
+
     init {
         refreshDiagnostics()
         loadInstalledApps()
@@ -113,6 +122,114 @@ class KeyForgeViewModel(application: Application) : AndroidViewModel(application
                 _diagnostics.update { it.copy(lastLiveKey = key) }
             }
         }
+    }
+
+    /**
+     * Spins up a temporary Root/Shizuku `getevent -lt` listener across ALL `/dev/input/event*`
+     * nodes so OEM dedicated keys (such as Infinix Folax / AI buttons) are detected immediately
+     * during Record mode or Live Monitor even when the background engine is stopped or filtered.
+     */
+    fun startDirectKeyCapture() {
+        if (directCaptureJob?.isActive == true) return
+        directCaptureJob = viewModelScope.launch(Dispatchers.IO) {
+            val status = privilegeManager.refreshStatus()
+            val useRoot = status.rootState == PermissionState.GRANTED
+            val useShizuku = !useRoot && status.shizukuState == PermissionState.GRANTED
+
+            if (!useRoot && !useShizuku) {
+                _diagnostics.update {
+                    it.copy(
+                        isDirectCaptureActive = false,
+                        directCaptureSource = "IN-APP",
+                        privilegeStatus = status,
+                    )
+                }
+                return@launch
+            }
+
+            _diagnostics.update {
+                it.copy(
+                    isDirectCaptureActive = true,
+                    directCaptureSource = if (useRoot) "ROOT" else "SHIZUKU",
+                    privilegeStatus = status,
+                    lastRawEventLine = "Listening on all /dev/input/event* nodes...",
+                )
+            }
+
+            try {
+                if (useRoot) {
+                    val process = privilegeManager.startRootEventStream(emptySet()) ?: run {
+                        _diagnostics.update {
+                            it.copy(
+                                isDirectCaptureActive = false,
+                                lastRawEventLine = "Failed to spawn su getevent -lt",
+                            )
+                        }
+                        return@launch
+                    }
+                    directCaptureProcess = process
+                    process.inputStream.bufferedReader().use { reader ->
+                        while (isActive) {
+                            val line = reader.readLine() ?: break
+                            val trimmed = line.trim()
+                            if (trimmed.contains("EV_KEY", ignoreCase = true) ||
+                                trimmed.contains("could not", ignoreCase = true) ||
+                                trimmed.contains("denied", ignoreCase = true)
+                            ) {
+                                _diagnostics.update { it.copy(lastRawEventLine = trimmed.take(120)) }
+                            }
+                            val parsed = EvdevParser.parseKeyLine(line, "ROOT") ?: continue
+                            app.emitCapturedKey(parsed)
+                        }
+                    }
+                } else {
+                    val remote = privilegeManager.startShizukuEventStream(emptySet()) ?: return@launch
+                    directShizukuStream = remote
+                    remote.openReader()?.use { reader ->
+                        while (isActive) {
+                            val line = reader.readLine() ?: break
+                            val trimmed = line.trim()
+                            if (trimmed.contains("EV_KEY", ignoreCase = true)) {
+                                _diagnostics.update { it.copy(lastRawEventLine = trimmed.take(120)) }
+                            }
+                            val parsed = EvdevParser.parseKeyLine(line, "SHIZUKU") ?: continue
+                            app.emitCapturedKey(parsed)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Stream cancelled or closed cleanly
+            } finally {
+                stopDirectCaptureResources()
+                _diagnostics.update {
+                    it.copy(isDirectCaptureActive = false, directCaptureSource = null)
+                }
+            }
+        }
+    }
+
+    fun stopDirectKeyCapture() {
+        directCaptureJob?.cancel()
+        directCaptureJob = null
+        stopDirectCaptureResources()
+        _diagnostics.update { it.copy(isDirectCaptureActive = false, directCaptureSource = null) }
+    }
+
+    fun toggleDirectKeyCapture() {
+        if (_diagnostics.value.isDirectCaptureActive) stopDirectKeyCapture()
+        else startDirectKeyCapture()
+    }
+
+    private fun stopDirectCaptureResources() {
+        runCatching { directCaptureProcess?.destroy() }
+        directCaptureProcess = null
+        runCatching { directShizukuStream?.destroy() }
+        directShizukuStream = null
+    }
+
+    override fun onCleared() {
+        stopDirectKeyCapture()
+        super.onCleared()
     }
 
     fun setMappingFilter(filter: MappingFilter) {

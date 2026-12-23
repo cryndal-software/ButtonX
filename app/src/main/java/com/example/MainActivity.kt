@@ -196,16 +196,24 @@ private fun ButtonXRootApp(
         MappingEditorScreen(
             existing = editingMapping,
             latestKeyEvent = diagnostics.lastLiveKey,
+            captureSource = diagnostics.directCaptureSource,
+            lastRawEventLine = diagnostics.lastRawEventLine ?: serviceState.lastRawLine,
             installedApps = diagnostics.installedApps,
             scannedDevices = diagnostics.scannedDevices,
-            onRecordingActiveChange = onHardwareCaptureChanged,
+            onRecordingActiveChange = { active ->
+                onHardwareCaptureChanged(active)
+                if (active) viewModel.startDirectKeyCapture()
+                else viewModel.stopDirectKeyCapture()
+            },
             onSave = { entity ->
+                viewModel.stopDirectKeyCapture()
                 viewModel.saveMapping(entity)
                 isEditorOpen = false
                 editingMapping = null
             },
             onTestAction = { viewModel.testMappingAction(it) },
             onBack = {
+                viewModel.stopDirectKeyCapture()
                 isEditorOpen = false
                 editingMapping = null
             },
@@ -333,6 +341,7 @@ private fun ButtonXRootApp(
                             onToggleGlobalHaptics = viewModel::setGlobalHaptics,
                             onScanDevices = viewModel::scanInputDevices,
                             onToggleDevicePath = viewModel::toggleDevicePath,
+                            onToggleDirectCapture = viewModel::toggleDirectKeyCapture,
                             onThemeModeChange = viewModel::setThemeMode,
                         )
 

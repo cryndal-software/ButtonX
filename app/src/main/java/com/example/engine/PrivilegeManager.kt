@@ -60,28 +60,43 @@ class PrivilegeManager(private val context: Context) {
             "/sbin/su",
             "/data/adb/magisk/su",
             "/data/adb/ksu/bin/su",
+            "/data/adb/ap/bin/su",
         )
 
-        val existing = candidatePaths.firstOrNull { path ->
-            path == "su" || runCatching { File(path).exists() }.getOrDefault(false)
+        var sawExistingBinary = false
+        var lastError = ""
+        var timedOut = false
+
+        for (candidate in candidatePaths) {
+            if (candidate != "su" && !runCatching { File(candidate).exists() }.getOrDefault(false)) {
+                continue
+            }
+            if (candidate != "su") sawExistingBinary = true
+
+            val testResult = withTimeoutOrNull(3500L) {
+                runRootCommandInternal(candidate, "id")
+            }
+            if (testResult == null) {
+                timedOut = true
+                lastError = "su prompt timed out ($candidate)"
+                continue
+            }
+            if (testResult.isSuccess && testResult.stdout.contains("uid=0")) {
+                resolvedSuBinary = candidate
+                val idSummary = testResult.stdout.lineSequence().firstOrNull()?.take(48) ?: "uid=0(root)"
+                return@withContext PermissionState.GRANTED to "Root active · $idSummary"
+            } else if (testResult.stderr.isNotBlank()) {
+                sawExistingBinary = true
+                lastError = testResult.stderr
+            }
         }
 
-        if (existing == null) {
-            return@withContext PermissionState.UNAVAILABLE to "No su binary detected on this device"
-        }
-
-        val testResult = withTimeoutOrNull(4500L) {
-            runRootCommandInternal(existing, "id")
-        } ?: return@withContext PermissionState.DENIED to "su prompt timed out"
-
-        if (testResult.isSuccess && testResult.stdout.contains("uid=0")) {
-            resolvedSuBinary = existing
-            val idSummary = testResult.stdout.lineSequence().firstOrNull()?.take(48) ?: "uid=0(root)"
-            PermissionState.GRANTED to "Root active · $idSummary"
-        } else if (candidatePaths.drop(1).none { runCatching { File(it).exists() }.getOrDefault(false) }) {
-            PermissionState.UNAVAILABLE to "Device is not rooted (no su access)"
+        if (timedOut) {
+            PermissionState.DENIED to lastError.ifBlank { "su prompt timed out" }
+        } else if (sawExistingBinary) {
+            PermissionState.DENIED to lastError.ifBlank { "Root permission denied by manager" }
         } else {
-            PermissionState.DENIED to (testResult.stderr.ifBlank { "Root permission denied by manager" })
+            PermissionState.UNAVAILABLE to "No su binary detected on this device"
         }
     }
 
@@ -246,16 +261,17 @@ class PrivilegeManager(private val context: Context) {
         }
     }
 
-    fun startRootEventStream(devicePaths: Set<String>): Process? {
+    fun startRootEventStream(devicePaths: Set<String> = emptySet()): Process? {
         val su = resolvedSuBinary ?: "su"
         val validatedPaths = devicePaths.filter { EvdevParser.isSafeDevicePath(it) }
-        val command = when {
-            validatedPaths.size == 1 -> "exec getevent -lt ${validatedPaths.first()}"
-            else -> "exec getevent -lt"
+        val command = if (validatedPaths.size == 1) {
+            "getevent -lt ${validatedPaths.first()}"
+        } else {
+            "getevent -lt"
         }
         return try {
             ProcessBuilder(su, "-c", command)
-                .redirectErrorStream(false)
+                .redirectErrorStream(true)
                 .start()
         } catch (_: Exception) {
             null

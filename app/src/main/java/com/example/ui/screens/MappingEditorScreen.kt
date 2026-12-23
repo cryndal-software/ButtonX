@@ -80,6 +80,8 @@ import com.example.ui.components.actionIcon
 fun MappingEditorScreen(
     existing: KeyMappingEntity?,
     latestKeyEvent: CapturedKeyEvent?,
+    captureSource: String?,
+    lastRawEventLine: String?,
     installedApps: List<InstalledAppInfo>,
     scannedDevices: List<InputDeviceInfo>,
     onRecordingActiveChange: (Boolean) -> Unit,
@@ -114,6 +116,10 @@ fun MappingEditorScreen(
 
     LaunchedEffect(isRecording) {
         onRecordingActiveChange(isRecording)
+    }
+
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { onRecordingActiveChange(false) }
     }
 
     // Consume live captured key only when recording is active
@@ -294,10 +300,23 @@ fun MappingEditorScreen(
                                         color = if (isRecording) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface,
                                     )
                                     Text(
-                                        text = "$keyLabel · code $keyCode" + if (selectedDevicePath.isNotBlank()) " · $selectedDevicePath" else "",
+                                        text = if (isRecording) {
+                                            val src = captureSource ?: "IN-APP"
+                                            "Listening via $src (all /dev/input nodes)"
+                                        } else {
+                                            "$keyLabel · code $keyCode" + if (selectedDevicePath.isNotBlank()) " · $selectedDevicePath" else ""
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    if (isRecording && !lastRawEventLine.isNullOrBlank()) {
+                                        Text(
+                                            text = lastRawEventLine,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1,
+                                        )
+                                    }
                                 }
                                 Spacer(modifier = Modifier.width(8.dp))
                                 if (isRecording) {
