@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">ButtonX</string>
+    <string name="notification_channel_name">ButtonX Engine</string>
+    <string name="notification_channel_desc">Optional keep-alive channel when Stealth Mode is turned off</string>
+    <string name="notification_action_stop">Stop</string>
+    <string name="tab_mappings">Mappings</string>
+    <string name="tab_engine">Engine</string>
+    <string name="tab_activity">Activity</string>
+    <string name="tab_settings">Settings</string>
+    <string name="action_new_map">New Map</string>
+    <string name="empty_mappings_title">No button maps yet</string>
+    <string name="empty_mappings_subtitle">Remap volume, camera, or headset buttons to custom actions — even with the screen off.</string>
+</resources>

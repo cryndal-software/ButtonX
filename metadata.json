@@ -1,0 +1,6 @@
+{
+  "name": "ButtonX",
+  "description": "Notification-free low-battery physical button keymapper by Cryndal Software with screen-off Root and Shizuku support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
