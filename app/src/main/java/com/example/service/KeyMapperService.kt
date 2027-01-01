@@ -88,6 +88,7 @@ class KeyMapperService : Service() {
     private var isInForegroundMode = false
 
     private var keepAliveObserverJob: Job? = null
+    private var shizukuObserverJob: Job? = null
 
     private enum class KernelClockType { UNKNOWN, MONOTONIC, BOOTTIME }
     @Volatile
@@ -108,6 +109,22 @@ class KeyMapperService : Service() {
         keepAliveObserverJob = serviceScope.launch {
             KeepAliveAccessibilityService.isConnected.collect { connected ->
                 _runtimeState.update { it.copy(keepAliveBound = connected) }
+            }
+        }
+
+        shizukuObserverJob = serviceScope.launch {
+            app.privilegeManager.shizukuEvents.collect {
+                val desired = app.settingsStore.settings.value.serviceDesiredRunning
+                val pref = app.settingsStore.settings.value.preferredBackend
+                val state = _runtimeState.value
+                if (desired &&
+                    state.isRunning &&
+                    state.activeBackend == ActiveBackend.NONE &&
+                    pref != BackendPreference.ROOT &&
+                    app.privilegeManager.isShizukuPermissionGranted()
+                ) {
+                    startListening()
+                }
             }
         }
 
@@ -487,6 +504,7 @@ class KeyMapperService : Service() {
             scheduleSilentRestart()
         }
         keepAliveObserverJob?.cancel()
+        shizukuObserverJob?.cancel()
         rulesJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()

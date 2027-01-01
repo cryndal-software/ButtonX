@@ -109,6 +109,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshBatteryStatus()
+        viewModel.refreshShizukuStatus()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -151,6 +152,10 @@ private fun ButtonXRootApp(
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
         onResult = { viewModel.toggleEngineService() },
+    )
+    val legacyShizukuPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+        onResult = { viewModel.refreshShizukuStatus() },
     )
 
     fun onToggleEngineClick() {
@@ -341,7 +346,13 @@ private fun ButtonXRootApp(
                             onBackendPreferenceChange = viewModel::setBackendPreference,
                             onRefreshDiagnostics = viewModel::refreshDiagnostics,
                             onTestRoot = viewModel::testRootAccess,
-                            onRequestShizuku = viewModel::requestShizukuPermission,
+                            onRequestShizuku = {
+                                viewModel.requestShizukuPermission {
+                                    legacyShizukuPermissionLauncher.launch(
+                                        com.example.engine.PrivilegeManager.SHIZUKU_PERMISSION,
+                                    )
+                                }
+                            },
                             onOpenBatterySettings = viewModel::openBatteryOptimizationSettings,
                             onEnableAntiFreeze = viewModel::enableAntiFreezeKeepAlive,
                             onToggleLowPowerFilter = viewModel::setLowPowerFilter,

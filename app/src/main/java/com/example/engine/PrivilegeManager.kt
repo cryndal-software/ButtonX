@@ -11,20 +11,24 @@ package com.example.engine
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
-import android.os.Bundle
 import android.os.IBinder
-import android.os.Parcel
+import android.os.ParcelFileDescriptor
 import com.example.data.model.ActiveBackend
 import com.example.service.KeepAliveAccessibilityService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import moe.shizuku.server.IRemoteProcess
+import moe.shizuku.server.IShizukuService
+import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
-import java.util.concurrent.TimeUnit
+import java.lang.reflect.Method
 
 enum class PermissionState(val label: String) {
     GRANTED("Granted"),
@@ -32,6 +36,22 @@ enum class PermissionState(val label: String) {
     NOT_RUNNING("Not Running"),
     NOT_INSTALLED("Not Installed"),
     UNAVAILABLE("Unavailable"),
+}
+
+sealed interface ShizukuEvent {
+    data object BinderReceived : ShizukuEvent
+    data object BinderDead : ShizukuEvent
+    data class PermissionResult(val granted: Boolean) : ShizukuEvent
+}
+
+enum class ShizukuRequestOutcome {
+    ALREADY_GRANTED_OPENED_MANAGER,
+    ALREADY_GRANTED,
+    DIALOG_SHOWN,
+    NEEDS_PRE_V11_RUNTIME_PERMISSION,
+    NOT_RUNNING_LAUNCHED_MANAGER,
+    NOT_INSTALLED,
+    FAILED,
 }
 
 data class ShellResult(
@@ -51,16 +71,45 @@ data class PrivilegeStatus(
 )
 
 /**
- * Provides real privileged command execution and event streaming via Root (`su`) or Shizuku Binder IPC.
+ * Provides real privileged command execution and event streaming via Root (`su`) or official Shizuku SDK.
  * Never fakes permission grants: honestly reports device capabilities when neither backend is present.
  */
 class PrivilegeManager(private val context: Context) {
 
     @Volatile
-    private var shizukuBinder: IBinder? = null
+    private var resolvedSuBinary: String? = null
 
     @Volatile
-    private var resolvedSuBinary: String? = null
+    private var listenersRegistered = false
+
+    private val _shizukuEvents = MutableSharedFlow<ShizukuEvent>(extraBufferCapacity = 16)
+    val shizukuEvents: SharedFlow<ShizukuEvent> = _shizukuEvents.asSharedFlow()
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        _shizukuEvents.tryEmit(ShizukuEvent.BinderReceived)
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        _shizukuEvents.tryEmit(ShizukuEvent.BinderDead)
+    }
+
+    private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+        if (requestCode == SHIZUKU_REQUEST_CODE) {
+            _shizukuEvents.tryEmit(
+                ShizukuEvent.PermissionResult(grantResult == PackageManager.PERMISSION_GRANTED),
+            )
+        }
+    }
+
+    fun initShizukuListeners() {
+        if (listenersRegistered) return
+        runCatching {
+            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+            Shizuku.addBinderDeadListener(binderDeadListener)
+            Shizuku.addRequestPermissionResultListener(permissionResultListener)
+            listenersRegistered = true
+        }
+    }
 
     suspend fun probeRoot(): Pair<PermissionState, String> = withContext(Dispatchers.IO) {
         val candidatePaths = listOf(
@@ -111,23 +160,25 @@ class PrivilegeManager(private val context: Context) {
     }
 
     suspend fun probeShizuku(): Pair<PermissionState, String> = withContext(Dispatchers.IO) {
-        val installed = isShizukuInstalled()
-        if (!installed) {
-            return@withContext PermissionState.NOT_INSTALLED to "Install Shizuku to run without root"
+        // Check pingBinder() FIRST so both Shizuku and Sui (Magisk/KSU module without Shizuku APK) are detected.
+        val binderAlive = isShizukuBinderAlive()
+        if (!binderAlive) {
+            return@withContext if (isShizukuInstalled()) {
+                PermissionState.NOT_RUNNING to "Shizuku installed · Start service via Wireless Debugging or ADB"
+            } else {
+                PermissionState.NOT_INSTALLED to "Install Shizuku to run without root"
+            }
         }
 
-        val binder = tryAcquireShizukuBinder()
-        if (binder == null || !binder.pingBinder()) {
-            return@withContext PermissionState.NOT_RUNNING to "Shizuku installed · Start service via ADB or wireless debug"
-        }
-
-        val granted = checkShizukuPermission(binder)
+        val granted = isShizukuPermissionGranted()
         if (granted) {
-            val uid = queryShizukuUid(binder)
+            val uid = runCatching { Shizuku.getUid() }.getOrDefault(2000)
+            val version = runCatching { Shizuku.getVersion() }.getOrNull()
             val modeLabel = if (uid == 0) "Root" else "ADB shell"
-            PermissionState.GRANTED to "Shizuku active · $modeLabel (uid=$uid)"
+            val apiTag = version?.let { " · API v$it" }.orEmpty()
+            PermissionState.GRANTED to "Shizuku active · $modeLabel (uid=$uid)$apiTag"
         } else {
-            PermissionState.DENIED to "Shizuku running · Tap Request Permission"
+            PermissionState.DENIED to "Shizuku running · Tap Request Shizuku Access"
         }
     }
 
@@ -143,111 +194,79 @@ class PrivilegeManager(private val context: Context) {
         )
     }
 
-    fun isShizukuInstalled(): Boolean {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.packageManager.getPackageInfo(
-                    SHIZUKU_PACKAGE,
-                    PackageManager.PackageInfoFlags.of(0),
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                context.packageManager.getPackageInfo(SHIZUKU_PACKAGE, 0)
-            }
-            true
-        } catch (_: Exception) {
-            false
-        }
+    fun isShizukuBinderAlive(): Boolean {
+        return runCatching { Shizuku.pingBinder() }.getOrDefault(false)
     }
 
-    fun launchShizukuManager(): Boolean {
-        val intent = context.packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE) ?: return false
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    fun isShizukuPermissionGranted(): Boolean {
+        if (!isShizukuBinderAlive()) return false
         return runCatching {
-            context.startActivity(intent)
-            true
+            if (Shizuku.isPreV11()) {
+                context.checkSelfPermission(SHIZUKU_PERMISSION) == PackageManager.PERMISSION_GRANTED
+            } else {
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+            }
         }.getOrDefault(false)
     }
 
-    fun requestShizukuPermission(): Boolean {
-        val binder = tryAcquireShizukuBinder() ?: return launchShizukuManager()
-        if (!binder.pingBinder()) return launchShizukuManager()
-
-        return try {
-            val data = Parcel.obtain()
-            val reply = Parcel.obtain()
-            try {
-                data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
-                data.writeInt(SHIZUKU_REQUEST_CODE)
-                binder.transact(TRANSACTION_REQUEST_PERMISSION, data, reply, 0)
-                reply.readException()
+    fun isShizukuInstalled(): Boolean {
+        for (pkg in SHIZUKU_PACKAGES) {
+            val found = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    context.packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.packageManager.getPackageInfo(pkg, 0)
+                }
                 true
-            } finally {
-                data.recycle()
-                reply.recycle()
-            }
-        } catch (_: Exception) {
-            launchShizukuManager()
+            }.getOrDefault(false)
+            if (found) return true
         }
+        return false
     }
 
-    private fun tryAcquireShizukuBinder(): IBinder? {
-        shizukuBinder?.let { if (it.pingBinder()) return it }
+    fun launchShizukuManager(): Boolean {
+        for (pkg in SHIZUKU_PACKAGES) {
+            val intent = context.packageManager.getLaunchIntentForPackage(pkg) ?: continue
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val started = runCatching {
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (started) return true
+        }
+        return false
+    }
 
-        return try {
-            val providerUri = Uri.parse("content://$SHIZUKU_PACKAGE.shizuku")
-            val extras = Bundle().apply {
-                putString("package", context.packageName)
-            }
-            val result = context.contentResolver.call(providerUri, "sendBinder", null, extras)
-            val binder = result?.getBinder(SHIZUKU_BINDER_EXTRA)
-            if (binder != null && binder.pingBinder()) {
-                shizukuBinder = binder
-                binder
+    fun requestShizukuPermission(openManagerIfGranted: Boolean = true): ShizukuRequestOutcome {
+        initShizukuListeners()
+        if (!isShizukuBinderAlive()) {
+            return if (launchShizukuManager()) {
+                ShizukuRequestOutcome.NOT_RUNNING_LAUNCHED_MANAGER
             } else {
-                null
+                ShizukuRequestOutcome.NOT_INSTALLED
             }
-        } catch (_: Exception) {
-            null
         }
-    }
 
-    private fun checkShizukuPermission(binder: IBinder): Boolean {
-        val manifestCheck = context.checkSelfPermission(SHIZUKU_PERMISSION) == PackageManager.PERMISSION_GRANTED
-        if (manifestCheck) return true
-        return try {
-            val data = Parcel.obtain()
-            val reply = Parcel.obtain()
-            try {
-                data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
-                data.writeInt(0)
-                binder.transact(TRANSACTION_CHECK_SELF_PERMISSION, data, reply, 0)
-                reply.readException()
-                reply.readInt() == PackageManager.PERMISSION_GRANTED
-            } finally {
-                data.recycle()
-                reply.recycle()
+        if (isShizukuPermissionGranted()) {
+            return if (openManagerIfGranted && launchShizukuManager()) {
+                ShizukuRequestOutcome.ALREADY_GRANTED_OPENED_MANAGER
+            } else {
+                ShizukuRequestOutcome.ALREADY_GRANTED
             }
-        } catch (_: Exception) {
-            false
         }
-    }
 
-    private fun queryShizukuUid(binder: IBinder): Int {
-        return try {
-            val data = Parcel.obtain()
-            val reply = Parcel.obtain()
-            try {
-                data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
-                binder.transact(TRANSACTION_GET_UID, data, reply, 0)
-                reply.readException()
-                reply.readInt()
-            } finally {
-                data.recycle()
-                reply.recycle()
-            }
-        } catch (_: Exception) {
-            2000
+        val preV11 = runCatching { Shizuku.isPreV11() }.getOrDefault(false)
+        if (preV11) {
+            return ShizukuRequestOutcome.NEEDS_PRE_V11_RUNTIME_PERMISSION
+        }
+
+        return runCatching {
+            Shizuku.requestPermission(SHIZUKU_REQUEST_CODE)
+            ShizukuRequestOutcome.DIALOG_SHOWN
+        }.getOrElse {
+            if (launchShizukuManager()) ShizukuRequestOutcome.NOT_RUNNING_LAUNCHED_MANAGER
+            else ShizukuRequestOutcome.FAILED
         }
     }
 
@@ -288,73 +307,56 @@ class PrivilegeManager(private val context: Context) {
         }
     }
 
-    /**
-     * Attempts to launch `getevent -lt` via Shizuku's remote process IPC.
-     * Note: Shizuku's Binder AIDL contract may vary by installed Shizuku version; returns null cleanly if unsupported.
-     */
     fun startShizukuEventStream(devicePaths: Set<String>): ShizukuRemoteStream? {
-        val binder = tryAcquireShizukuBinder() ?: return null
-        if (!binder.pingBinder()) return null
-
+        if (!isShizukuPermissionGranted()) return null
         val validatedPaths = devicePaths.filter { EvdevParser.isSafeDevicePath(it) }
-        val cmd = if (validatedPaths.size == 1) {
-            arrayOf("getevent", "-lt", validatedPaths.first())
+        val shellCmd = if (validatedPaths.size == 1) {
+            "getevent -lt ${validatedPaths.first()} 2>&1"
         } else {
-            arrayOf("getevent", "-lt")
+            "getevent -lt 2>&1"
         }
-
-        return try {
-            val data = Parcel.obtain()
-            val reply = Parcel.obtain()
-            val processBinder: IBinder?
-            try {
-                data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
-                data.writeStringArray(cmd)
-                data.writeStringArray(null)
-                data.writeString(null)
-                binder.transact(TRANSACTION_NEW_PROCESS, data, reply, 0)
-                reply.readException()
-                processBinder = reply.readStrongBinder()
-            } finally {
-                data.recycle()
-                reply.recycle()
-            }
-            processBinder?.let { ShizukuRemoteStream(it) }
-        } catch (_: Exception) {
-            null
-        }
+        return spawnShizukuProcess(arrayOf("sh", "-c", shellCmd))
     }
 
     suspend fun runShizukuCommand(cmd: Array<String>): ShellResult = withContext(Dispatchers.IO) {
-        val binder = tryAcquireShizukuBinder()
-            ?: return@withContext ShellResult(-1, "", "Shizuku binder unavailable")
-        try {
-            val data = Parcel.obtain()
-            val reply = Parcel.obtain()
-            val processBinder: IBinder?
-            try {
-                data.writeInterfaceToken(SHIZUKU_DESCRIPTOR)
-                data.writeStringArray(cmd)
-                data.writeStringArray(null)
-                data.writeString(null)
-                binder.transact(TRANSACTION_NEW_PROCESS, data, reply, 0)
-                reply.readException()
-                processBinder = reply.readStrongBinder()
-            } finally {
-                data.recycle()
-                reply.recycle()
-            }
-            if (processBinder == null) {
-                return@withContext ShellResult(-1, "", "Shizuku returned null process")
-            }
-            val stream = ShizukuRemoteStream(processBinder)
+        if (!isShizukuBinderAlive()) {
+            return@withContext ShellResult(-1, "", "Shizuku service is not running")
+        }
+        if (!isShizukuPermissionGranted()) {
+            return@withContext ShellResult(-1, "", "Shizuku permission not granted")
+        }
+        val stream = spawnShizukuProcess(cmd)
+            ?: return@withContext ShellResult(-1, "", "Failed to spawn Shizuku process")
+        return@withContext try {
             val stdout = stream.readAllOutput()
+            val stderr = stream.readAllError()
             val exitCode = stream.waitForExit()
-            stream.destroy()
-            ShellResult(exitCode, stdout, "")
+            ShellResult(exitCode, stdout, stderr)
         } catch (e: Exception) {
             ShellResult(-1, "", e.message ?: "Shizuku execution failed")
+        } finally {
+            stream.destroy()
         }
+    }
+
+    private fun spawnShizukuProcess(cmd: Array<String>): ShizukuRemoteStream? {
+        // 1. Primary path: invoke Shizuku's internal `newProcess(String[], String[], String)` returning a Java Process
+        val reflectedProcess = runCatching {
+            val method = shizukuNewProcessMethod ?: return@runCatching null
+            method.invoke(null, cmd, null, null) as? Process
+        }.getOrNull()
+        if (reflectedProcess != null) {
+            return ShizukuRemoteStream.fromProcess(reflectedProcess)
+        }
+
+        // 2. Fallback path: direct compiled AIDL call on IShizukuService from Shizuku.getBinder()
+        val binder: IBinder = runCatching { Shizuku.getBinder() }.getOrNull() ?: return null
+        if (!binder.pingBinder()) return null
+        return runCatching {
+            val service = IShizukuService.Stub.asInterface(binder) ?: return null
+            val remote = service.newProcess(cmd, null, null) ?: return null
+            ShizukuRemoteStream.fromRemote(remote)
+        }.getOrNull()
     }
 
     /**
@@ -446,89 +448,77 @@ class PrivilegeManager(private val context: Context) {
             putRes.isSuccess
         }
 
-    class ShizukuRemoteStream(private val remoteProcess: IBinder) {
+    class ShizukuRemoteStream private constructor(
+        private val process: Process?,
+        private val remoteProcess: IRemoteProcess?,
+    ) {
         fun openReader(): BufferedReader? {
-            val pfd = getInputStreamFd() ?: return null
-            return BufferedReader(InputStreamReader(android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd)))
+            val proc = process
+            if (proc != null) {
+                return BufferedReader(InputStreamReader(proc.inputStream))
+            }
+            val pfd = runCatching { remoteProcess?.inputStream }.getOrNull() ?: return null
+            return BufferedReader(InputStreamReader(ParcelFileDescriptor.AutoCloseInputStream(pfd)))
         }
 
         fun readAllOutput(): String {
             return openReader()?.use { it.readText() }?.trim().orEmpty()
         }
 
-        private fun getInputStreamFd(): android.os.ParcelFileDescriptor? {
-            return try {
-                val data = Parcel.obtain()
-                val reply = Parcel.obtain()
-                try {
-                    data.writeInterfaceToken(REMOTE_PROCESS_DESCRIPTOR)
-                    remoteProcess.transact(PROCESS_TX_GET_INPUT_STREAM, data, reply, 0)
-                    reply.readException()
-                    if (reply.readInt() != 0) {
-                        android.os.ParcelFileDescriptor.CREATOR.createFromParcel(reply)
-                    } else {
-                        null
-                    }
-                } finally {
-                    data.recycle()
-                    reply.recycle()
-                }
-            } catch (_: Exception) {
-                null
+        fun readAllError(): String {
+            val proc = process
+            if (proc != null) {
+                return runCatching {
+                    proc.errorStream.bufferedReader().use { it.readText() }.trim()
+                }.getOrDefault("")
             }
+            val pfd = runCatching { remoteProcess?.errorStream }.getOrNull() ?: return ""
+            return runCatching {
+                BufferedReader(InputStreamReader(ParcelFileDescriptor.AutoCloseInputStream(pfd))).use {
+                    it.readText()
+                }.trim()
+            }.getOrDefault("")
         }
 
         fun waitForExit(): Int {
-            return try {
-                val data = Parcel.obtain()
-                val reply = Parcel.obtain()
-                try {
-                    data.writeInterfaceToken(REMOTE_PROCESS_DESCRIPTOR)
-                    remoteProcess.transact(PROCESS_TX_WAIT_FOR, data, reply, 0)
-                    reply.readException()
-                    reply.readInt()
-                } finally {
-                    data.recycle()
-                    reply.recycle()
-                }
-            } catch (_: Exception) {
-                -1
-            }
+            return runCatching {
+                process?.waitFor() ?: remoteProcess?.waitFor() ?: -1
+            }.getOrDefault(-1)
         }
 
         fun destroy() {
             runCatching {
-                val data = Parcel.obtain()
-                val reply = Parcel.obtain()
-                try {
-                    data.writeInterfaceToken(REMOTE_PROCESS_DESCRIPTOR)
-                    remoteProcess.transact(PROCESS_TX_DESTROY, data, reply, 0)
-                    reply.readException()
-                } finally {
-                    data.recycle()
-                    reply.recycle()
-                }
+                process?.destroy() ?: remoteProcess?.destroy()
             }
+        }
+
+        companion object {
+            fun fromProcess(process: Process) = ShizukuRemoteStream(process = process, remoteProcess = null)
+            fun fromRemote(remote: IRemoteProcess) = ShizukuRemoteStream(process = null, remoteProcess = remote)
         }
     }
 
     companion object {
         const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+        private val SHIZUKU_PACKAGES = listOf(
+            "moe.shizuku.privileged.api",
+            "moe.shizuku.manager",
+        )
         const val SHIZUKU_PERMISSION = "moe.shizuku.manager.permission.API_V23"
-        private const val SHIZUKU_BINDER_EXTRA = "moe.shizuku.privileged.api.intent.extra.BINDER"
-        private const val SHIZUKU_DESCRIPTOR = "moe.shizuku.server.IShizukuService"
-        private const val REMOTE_PROCESS_DESCRIPTOR = "moe.shizuku.server.IRemoteProcess"
         private const val SHIZUKU_REQUEST_CODE = 4201
-
-        private const val TRANSACTION_GET_UID = IBinder.FIRST_CALL_TRANSACTION + 3
-        private const val TRANSACTION_NEW_PROCESS = IBinder.FIRST_CALL_TRANSACTION + 7
-        private const val TRANSACTION_REQUEST_PERMISSION = IBinder.FIRST_CALL_TRANSACTION + 14
-        private const val TRANSACTION_CHECK_SELF_PERMISSION = IBinder.FIRST_CALL_TRANSACTION + 16
 
         private val SAFE_PACKAGE = Regex("^[a-zA-Z0-9._]+$")
         private val SAFE_COMPONENT = Regex("^[a-zA-Z0-9._/$]+$")
-        private const val PROCESS_TX_GET_INPUT_STREAM = IBinder.FIRST_CALL_TRANSACTION + 1
-        private const val PROCESS_TX_WAIT_FOR = IBinder.FIRST_CALL_TRANSACTION + 3
-        private const val PROCESS_TX_DESTROY = IBinder.FIRST_CALL_TRANSACTION + 5
+
+        private val shizukuNewProcessMethod: Method? by lazy {
+            runCatching {
+                Shizuku::class.java.getDeclaredMethod(
+                    "newProcess",
+                    Array<String>::class.java,
+                    Array<String>::class.java,
+                    String::class.java,
+                ).apply { isAccessible = true }
+            }.getOrNull()
+        }
     }
 }

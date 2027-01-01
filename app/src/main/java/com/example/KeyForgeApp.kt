@@ -42,7 +42,9 @@ class KeyForgeApp : Application() {
             eventLogDao = database.eventLogDao(),
         )
         settingsStore = SettingsStore(this)
-        privilegeManager = PrivilegeManager(this)
+        privilegeManager = PrivilegeManager(this).apply {
+            initShizukuListeners()
+        }
         actionExecutor = ActionExecutor(this, privilegeManager)
 
         if (settingsStore.settings.value.serviceDesiredRunning &&

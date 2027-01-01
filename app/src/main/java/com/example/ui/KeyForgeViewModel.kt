@@ -37,6 +37,8 @@ import com.example.engine.EvdevParser
 import com.example.engine.PermissionState
 import com.example.engine.PrivilegeStatus
 import com.example.engine.ReleaseInfo
+import com.example.engine.ShizukuEvent
+import com.example.engine.ShizukuRequestOutcome
 import com.example.engine.UpdateCheckResult
 import com.example.service.KeyMapperService
 import com.example.service.ServiceRuntimeState
@@ -135,6 +137,37 @@ class KeyForgeViewModel(application: Application) : AndroidViewModel(application
             com.example.service.KeepAliveAccessibilityService.isConnected.collect { connected ->
                 val enabled = connected || com.example.service.KeepAliveAccessibilityService.isEnabledInSettings(app)
                 _diagnostics.update { it.copy(isKeepAliveActive = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            privilegeManager.shizukuEvents.collect { event ->
+                val (state, detail) = privilegeManager.probeShizuku()
+                _diagnostics.update {
+                    it.copy(
+                        privilegeStatus = it.privilegeStatus.copy(
+                            shizukuState = state,
+                            shizukuDetail = detail,
+                            lastCheckedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+                if (event is ShizukuEvent.PermissionResult) {
+                    _diagnostics.update {
+                        it.copy(
+                            feedbackBanner = if (event.granted) {
+                                "Shizuku permission granted"
+                            } else {
+                                "Shizuku permission denied — enable ButtonX in Shizuku Authorized apps"
+                            },
+                        )
+                    }
+                }
+                if (state == PermissionState.GRANTED &&
+                    settings.value.serviceDesiredRunning &&
+                    serviceState.value.activeBackend == ActiveBackend.NONE
+                ) {
+                    KeyMapperService.restart(app)
+                }
             }
         }
     }
@@ -310,6 +343,21 @@ class KeyForgeViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun refreshShizukuStatus() {
+        viewModelScope.launch {
+            val (state, detail) = privilegeManager.probeShizuku()
+            _diagnostics.update {
+                it.copy(
+                    privilegeStatus = it.privilegeStatus.copy(
+                        shizukuState = state,
+                        shizukuDetail = detail,
+                        lastCheckedAt = System.currentTimeMillis(),
+                    ),
+                )
+            }
+        }
+    }
+
     private fun checkKeepAliveActive(): Boolean {
         return com.example.service.KeepAliveAccessibilityService.isConnected.value ||
             com.example.service.KeepAliveAccessibilityService.isEnabledInSettings(app)
@@ -388,23 +436,37 @@ class KeyForgeViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun requestShizukuPermission() {
-        val launched = privilegeManager.requestShizukuPermission()
-        if (!launched) {
-            _diagnostics.update {
-                it.copy(feedbackBanner = "Shizuku app (moe.shizuku.privileged.api) is not installed.")
-            }
-        } else {
-            viewModelScope.launch {
-                val (state, detail) = privilegeManager.probeShizuku()
+    fun requestShizukuPermission(onNeedLegacyRuntimePermission: (() -> Unit)? = null) {
+        when (privilegeManager.requestShizukuPermission(openManagerIfGranted = true)) {
+            ShizukuRequestOutcome.DIALOG_SHOWN -> {
                 _diagnostics.update {
-                    it.copy(
-                        privilegeStatus = it.privilegeStatus.copy(
-                            shizukuState = state,
-                            shizukuDetail = detail,
-                            lastCheckedAt = System.currentTimeMillis(),
-                        ),
-                    )
+                    it.copy(feedbackBanner = "Approve ButtonX in the Shizuku permission prompt")
+                }
+            }
+            ShizukuRequestOutcome.NEEDS_PRE_V11_RUNTIME_PERMISSION -> {
+                if (onNeedLegacyRuntimePermission != null) {
+                    onNeedLegacyRuntimePermission()
+                } else {
+                    privilegeManager.launchShizukuManager()
+                }
+            }
+            ShizukuRequestOutcome.ALREADY_GRANTED,
+            ShizukuRequestOutcome.ALREADY_GRANTED_OPENED_MANAGER -> {
+                refreshShizukuStatus()
+            }
+            ShizukuRequestOutcome.NOT_RUNNING_LAUNCHED_MANAGER -> {
+                _diagnostics.update {
+                    it.copy(feedbackBanner = "Start Shizuku first, then return to ButtonX")
+                }
+            }
+            ShizukuRequestOutcome.NOT_INSTALLED -> {
+                _diagnostics.update {
+                    it.copy(feedbackBanner = "Shizuku app (moe.shizuku.privileged.api) is not installed.")
+                }
+            }
+            ShizukuRequestOutcome.FAILED -> {
+                _diagnostics.update {
+                    it.copy(feedbackBanner = "Could not request Shizuku permission. Check Shizuku Manager.")
                 }
             }
         }
