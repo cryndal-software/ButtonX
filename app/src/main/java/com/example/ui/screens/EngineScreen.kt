@@ -80,6 +80,7 @@ fun EngineScreen(
     onTestRoot: () -> Unit,
     onRequestShizuku: () -> Unit,
     onOpenBatterySettings: () -> Unit,
+    onEnableAntiFreeze: () -> Unit,
     onToggleLowPowerFilter: (Boolean) -> Unit,
     onToggleWakeLockPulse: (Boolean) -> Unit,
     onToggleStartOnBoot: (Boolean) -> Unit,
@@ -308,6 +309,70 @@ fun EngineScreen(
                                 shape = RoundedCornerShape(10.dp),
                             ) {
                                 Text("Open", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val keepAliveOk = diagnostics.isKeepAliveActive || serviceState.keepAliveBound
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (keepAliveOk) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                        } else {
+                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (keepAliveOk) MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                            else MaterialTheme.colorScheme.secondary.copy(alpha = 0.4f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (keepAliveOk) Icons.Rounded.CheckCircle else Icons.Rounded.Shield,
+                                contentDescription = null,
+                                tint = if (keepAliveOk) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (keepAliveOk) "Anti-Freeze Keep-Alive active"
+                                    else "Enable Anti-Freeze Keep-Alive",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = "Prevents Android from freezing ButtonX after 5-10 min with zero notification.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (!keepAliveOk) {
+                                Button(
+                                    onClick = onEnableAntiFreeze,
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("enable_antifreeze_button"),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text("Enable", style = MaterialTheme.typography.labelLarge)
+                                }
+                            } else {
+                                MonoBadge(
+                                    text = "NO FREEZE",
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.primary,
+                                )
                             }
                         }
                     }

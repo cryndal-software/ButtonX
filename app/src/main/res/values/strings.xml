@@ -10,4 +10,5 @@
     <string name="action_new_map">New Map</string>
     <string name="empty_mappings_title">No button maps yet</string>
     <string name="empty_mappings_subtitle">Remap volume, camera, or headset buttons to custom actions — even with the screen off.</string>
+    <string name="accessibility_service_desc">Keeps ButtonX active silently in the background without a notification so physical buttons work even after the screen is off or swiped from Recents. Reads zero screen content.</string>
 </resources>

@@ -68,6 +68,20 @@
                 android:value="Hardware physical button remapping using low-power blocking input stream with Root or Shizuku" />
         </service>
 
+        <service
+            android:name=".service.KeepAliveAccessibilityService"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
         <receiver
             android:name=".service.BootReceiver"
             android:enabled="true"

@@ -16,6 +16,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.Parcel
+import com.example.data.model.ActiveBackend
+import com.example.service.KeepAliveAccessibilityService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -355,6 +357,95 @@ class PrivilegeManager(private val context: Context) {
         }
     }
 
+    /**
+     * Exempts ButtonX from Android Doze, background execution caps, and Wakelock throttling
+     * via Root or Shizuku so stealth background operation never freezes after 5-10 minutes.
+     */
+    suspend fun applyBackgroundExemptions(backend: ActiveBackend): Boolean = withContext(Dispatchers.IO) {
+        val pkg = context.packageName
+        if (!SAFE_PACKAGE.matches(pkg) || backend == ActiveBackend.NONE) return@withContext false
+
+        val commands = listOf(
+            listOf("dumpsys", "deviceidle", "whitelist", "+$pkg"),
+            listOf("cmd", "deviceidle", "whitelist", "+$pkg"),
+            listOf("cmd", "appops", "set", pkg, "RUN_IN_BACKGROUND", "allow"),
+            listOf("cmd", "appops", "set", pkg, "RUN_ANY_IN_BACKGROUND", "allow"),
+            listOf("cmd", "appops", "set", pkg, "WAKE_LOCK", "allow"),
+        )
+        var anyOk = false
+        for (args in commands) {
+            val res = when (backend) {
+                ActiveBackend.ROOT -> runRootCommand(args.joinToString(" "), timeoutMs = 3000L)
+                ActiveBackend.SHIZUKU -> runShizukuCommand(args.toTypedArray())
+                ActiveBackend.NONE -> continue
+            }
+            if (res.isSuccess) anyOk = true
+        }
+        anyOk
+    }
+
+    /**
+     * Safely adds or removes ButtonX's zero-event [KeepAliveAccessibilityService] in
+     * `enabled_accessibility_services` via Root or Shizuku without disturbing any other
+     * enabled accessibility services (e.g. TalkBack or password managers).
+     */
+    suspend fun setKeepAliveAccessibility(enabled: Boolean, backend: ActiveBackend): Boolean =
+        withContext(Dispatchers.IO) {
+            if (backend == ActiveBackend.NONE) return@withContext false
+            val target = KeepAliveAccessibilityService.componentName(context)
+            val shortTarget = android.content.ComponentName(
+                context,
+                KeepAliveAccessibilityService::class.java,
+            ).flattenToShortString()
+
+            val currentRes = when (backend) {
+                ActiveBackend.ROOT -> runRootCommand("settings get secure enabled_accessibility_services", 3000L)
+                ActiveBackend.SHIZUKU -> runShizukuCommand(arrayOf("settings", "get", "secure", "enabled_accessibility_services"))
+                ActiveBackend.NONE -> return@withContext false
+            }
+            if (!currentRes.isSuccess) return@withContext false
+
+            val rawExisting = currentRes.stdout.trim()
+            val existingList = if (rawExisting.isEmpty() || rawExisting.equals("null", ignoreCase = true)) {
+                emptyList()
+            } else {
+                rawExisting.split(':')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && SAFE_COMPONENT.matches(it) }
+            }
+
+            val withoutOurs = existingList.filterNot {
+                it.equals(target, ignoreCase = true) || it.equals(shortTarget, ignoreCase = true)
+            }
+
+            val updatedList = if (enabled) withoutOurs + target else withoutOurs
+            val updatedValue = updatedList.joinToString(":")
+
+            val putRes = when (backend) {
+                ActiveBackend.ROOT -> {
+                    val cmd = if (updatedValue.isEmpty()) {
+                        "settings delete secure enabled_accessibility_services"
+                    } else {
+                        "settings put secure enabled_accessibility_services '$updatedValue' && settings put secure accessibility_enabled 1"
+                    }
+                    runRootCommand(cmd, 3000L)
+                }
+                ActiveBackend.SHIZUKU -> {
+                    if (updatedValue.isEmpty()) {
+                        runShizukuCommand(arrayOf("settings", "delete", "secure", "enabled_accessibility_services"))
+                    } else {
+                        val r1 = runShizukuCommand(
+                            arrayOf("settings", "put", "secure", "enabled_accessibility_services", updatedValue),
+                        )
+                        val r2 = runShizukuCommand(arrayOf("settings", "put", "secure", "accessibility_enabled", "1"))
+                        if (r1.isSuccess) r1 else r2
+                    }
+                }
+                ActiveBackend.NONE -> return@withContext false
+            }
+            putRes.isSuccess
+        }
+
     class ShizukuRemoteStream(private val remoteProcess: IBinder) {
         fun openReader(): BufferedReader? {
             val pfd = getInputStreamFd() ?: return null
@@ -434,6 +525,8 @@ class PrivilegeManager(private val context: Context) {
         private const val TRANSACTION_REQUEST_PERMISSION = IBinder.FIRST_CALL_TRANSACTION + 14
         private const val TRANSACTION_CHECK_SELF_PERMISSION = IBinder.FIRST_CALL_TRANSACTION + 16
 
+        private val SAFE_PACKAGE = Regex("^[a-zA-Z0-9._]+$")
+        private val SAFE_COMPONENT = Regex("^[a-zA-Z0-9._/$]+$")
         private const val PROCESS_TX_GET_INPUT_STREAM = IBinder.FIRST_CALL_TRANSACTION + 1
         private const val PROCESS_TX_WAIT_FOR = IBinder.FIRST_CALL_TRANSACTION + 3
         private const val PROCESS_TX_DESTROY = IBinder.FIRST_CALL_TRANSACTION + 5

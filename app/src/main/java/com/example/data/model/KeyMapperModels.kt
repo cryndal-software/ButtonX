@@ -123,6 +123,7 @@ data class CapturedKeyEvent(
     val displayName: String,
     val isDown: Boolean,
     val source: String,
+    val kernelTimestampSec: Double? = null,
     val timestampMs: Long = System.currentTimeMillis(),
 )
 

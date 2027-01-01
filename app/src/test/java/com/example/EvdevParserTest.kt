@@ -27,6 +27,7 @@ class EvdevParserTest {
         assertEquals("/dev/input/event2", event!!.devicePath)
         assertEquals("KEY_VOLUMEUP", event.evdevName)
         assertEquals(115, event.evdevCode)
+        assertEquals(1234.567890, event.kernelTimestampSec!!, 0.00001)
         assertTrue(event.isDown)
     }
 

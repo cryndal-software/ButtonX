@@ -67,10 +67,14 @@ class ActionExecutor(
     private fun initTorch() {
         runCatching {
             val manager = cameraManager ?: return
-            torchCameraId = manager.cameraIdList.firstOrNull { id ->
+            val flashIds = manager.cameraIdList.filter { id ->
                 manager.getCameraCharacteristics(id)
                     .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             }
+            torchCameraId = flashIds.firstOrNull { id ->
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: flashIds.firstOrNull()
             manager.registerTorchCallback(torchCallback, Handler(Looper.getMainLooper()))
         }
     }

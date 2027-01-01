@@ -69,6 +69,7 @@ data class DiagnosticUiState(
     val privilegeStatus: PrivilegeStatus = PrivilegeStatus(),
     val isCheckingPrivileges: Boolean = false,
     val isIgnoringBatteryOptimizations: Boolean = false,
+    val isKeepAliveActive: Boolean = false,
     val scannedDevices: List<InputDeviceInfo> = emptyList(),
     val isScanningDevices: Boolean = false,
     val deviceScanMessage: String? = null,
@@ -128,6 +129,12 @@ class KeyForgeViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.capturedKeys.collect { key ->
                 _diagnostics.update { it.copy(lastLiveKey = key) }
+            }
+        }
+        viewModelScope.launch {
+            com.example.service.KeepAliveAccessibilityService.isConnected.collect { connected ->
+                val enabled = connected || com.example.service.KeepAliveAccessibilityService.isEnabledInSettings(app)
+                _diagnostics.update { it.copy(isKeepAliveActive = enabled) }
             }
         }
     }
@@ -282,18 +289,30 @@ class KeyForgeViewModel(application: Application) : AndroidViewModel(application
             _diagnostics.update { it.copy(isCheckingPrivileges = true) }
             val status = privilegeManager.refreshStatus()
             val ignoringBattery = checkBatteryExemption()
+            val keepAlive = checkKeepAliveActive()
             _diagnostics.update {
                 it.copy(
                     privilegeStatus = status,
                     isCheckingPrivileges = false,
                     isIgnoringBatteryOptimizations = ignoringBattery,
+                    isKeepAliveActive = keepAlive,
                 )
             }
         }
     }
 
     fun refreshBatteryStatus() {
-        _diagnostics.update { it.copy(isIgnoringBatteryOptimizations = checkBatteryExemption()) }
+        _diagnostics.update {
+            it.copy(
+                isIgnoringBatteryOptimizations = checkBatteryExemption(),
+                isKeepAliveActive = checkKeepAliveActive(),
+            )
+        }
+    }
+
+    private fun checkKeepAliveActive(): Boolean {
+        return com.example.service.KeepAliveAccessibilityService.isConnected.value ||
+            com.example.service.KeepAliveAccessibilityService.isEnabledInSettings(app)
     }
 
     private fun checkBatteryExemption(): Boolean {
@@ -305,6 +324,47 @@ class KeyForgeViewModel(application: Application) : AndroidViewModel(application
 
     fun openBatteryOptimizationSettings() {
         val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { app.startActivity(intent) }
+    }
+
+    fun enableAntiFreezeKeepAlive() {
+        viewModelScope.launch {
+            val status = privilegeManager.refreshStatus()
+            val backend = when {
+                status.rootState == PermissionState.GRANTED -> com.example.data.model.ActiveBackend.ROOT
+                status.shizukuState == PermissionState.GRANTED -> com.example.data.model.ActiveBackend.SHIZUKU
+                else -> com.example.data.model.ActiveBackend.NONE
+            }
+            var ok = false
+            if (backend != com.example.data.model.ActiveBackend.NONE) {
+                privilegeManager.applyBackgroundExemptions(backend)
+                ok = privilegeManager.setKeepAliveAccessibility(true, backend)
+            }
+            if (ok) {
+                kotlinx.coroutines.delay(500L)
+                val active = checkKeepAliveActive()
+                _diagnostics.update {
+                    it.copy(
+                        isKeepAliveActive = active,
+                        isIgnoringBatteryOptimizations = checkBatteryExemption(),
+                        feedbackBanner = if (active) "Anti-Freeze Keep-Alive active (zero notification)"
+                        else "Enable ButtonX in Accessibility settings to prevent OS freeze",
+                    )
+                }
+                if (!active) openAccessibilitySettings()
+            } else {
+                openAccessibilitySettings()
+                _diagnostics.update {
+                    it.copy(feedbackBanner = "Toggle ButtonX ON under Accessibility to prevent 5-min OS freeze")
+                }
+            }
+        }
+    }
+
+    fun openAccessibilitySettings() {
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         runCatching { app.startActivity(intent) }

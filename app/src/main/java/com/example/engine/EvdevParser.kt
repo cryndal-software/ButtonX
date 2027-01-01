@@ -28,7 +28,7 @@ object EvdevParser {
     // `[  123.456] EV_KEY 02e0 DOWN`
     // `EV_KEY KEY_PROG1 00000001`
     private val LABELED_LINE = Regex(
-        """^(?:\[\s*[\d.]+\]\s+)?(?:(/dev/input/event\d+):\s+)?(?:EV_KEY|0001)\s+(\S+)\s+(DOWN|UP|REPEAT|0x[0-9a-fA-F]+|[0-9a-fA-F]{1,8})\s*$""",
+        """^(?:\[\s*([\d.]+)\]\s+)?(?:(/dev/input/event\d+):\s+)?(?:EV_KEY|0001)\s+(\S+)\s+(DOWN|UP|REPEAT|0x[0-9a-fA-F]+|[0-9a-fA-F]{1,8})\s*$""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -36,7 +36,7 @@ object EvdevParser {
     // `/dev/input/event2: 0001 02e0 00000001`
     // `[  123.456] 0001 02e0 00000001`
     private val RAW_HEX_LINE = Regex(
-        """^(?:\[\s*[\d.]+\]\s+)?(?:(/dev/input/event\d+):\s+)?0001\s+(?:0x)?([0-9a-fA-F]{1,4})\s+(?:0x)?([0-9a-fA-F]{1,8})\s*$""",
+        """^(?:\[\s*([\d.]+)\]\s+)?(?:(/dev/input/event\d+):\s+)?0001\s+(?:0x)?([0-9a-fA-F]{1,4})\s+(?:0x)?([0-9a-fA-F]{1,8})\s*$""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -64,10 +64,11 @@ object EvdevParser {
 
         // Try labeled format first (handles `EV_KEY <name|hex> DOWN|UP|00000001|00000000`)
         LABELED_LINE.matchEntire(trimmed)?.let { match ->
-            val rawDevice = match.groupValues[1]
+            val kernelTs = match.groupValues[1].toDoubleOrNull()
+            val rawDevice = match.groupValues[2]
             val device = rawDevice.ifBlank { defaultDevicePath ?: "/dev/input/event?" }
-            val keyToken = match.groupValues[2]
-            val state = match.groupValues[3].uppercase()
+            val keyToken = match.groupValues[3]
+            val state = match.groupValues[4].uppercase()
 
             val isDown = when (state) {
                 "DOWN", "1", "00000001", "0X1", "0X00000001" -> true
@@ -83,15 +84,22 @@ object EvdevParser {
                 }
             }
 
-            return buildCapturedEvent(device = device, keyToken = keyToken, isDown = isDown, source = source)
+            return buildCapturedEvent(
+                device = device,
+                keyToken = keyToken,
+                isDown = isDown,
+                source = source,
+                kernelTimestampSec = kernelTs,
+            )
         }
 
         // Fallback: raw hex `0001 <code> <value>`
         RAW_HEX_LINE.matchEntire(trimmed)?.let { match ->
-            val rawDevice = match.groupValues[1]
+            val kernelTs = match.groupValues[1].toDoubleOrNull()
+            val rawDevice = match.groupValues[2]
             val device = rawDevice.ifBlank { defaultDevicePath ?: "/dev/input/event?" }
-            val code = match.groupValues[2].toIntOrNull(16) ?: return null
-            val value = match.groupValues[3].toLongOrNull(16) ?: return null
+            val code = match.groupValues[3].toIntOrNull(16) ?: return null
+            val value = match.groupValues[4].toLongOrNull(16) ?: return null
             if (value == 2L) return null
             if (value != 0L && value != 1L) return null
 
@@ -105,6 +113,7 @@ object EvdevParser {
                 displayName = preset?.displayName ?: "Key 0x${code.toString(16).uppercase()} (#$code)",
                 isDown = value == 1L,
                 source = source,
+                kernelTimestampSec = kernelTs,
             )
         }
 
@@ -116,6 +125,7 @@ object EvdevParser {
         keyToken: String,
         isDown: Boolean,
         source: String,
+        kernelTimestampSec: Double?,
     ): CapturedKeyEvent {
         val upper = keyToken.uppercase()
         val preset = HardwareKeys.fromEvdevName(upper)
@@ -128,6 +138,7 @@ object EvdevParser {
                 displayName = preset.displayName,
                 isDown = isDown,
                 source = source,
+                kernelTimestampSec = kernelTimestampSec,
             )
         }
 
@@ -148,6 +159,7 @@ object EvdevParser {
                 displayName = display,
                 isDown = isDown,
                 source = source,
+                kernelTimestampSec = kernelTimestampSec,
             )
         }
 
@@ -161,6 +173,7 @@ object EvdevParser {
             displayName = HardwareKeys.displayNameFor(upper),
             isDown = isDown,
             source = source,
+            kernelTimestampSec = kernelTimestampSec,
         )
     }
 

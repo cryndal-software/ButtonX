@@ -52,6 +52,7 @@ data class ServiceRuntimeState(
     val isRunning: Boolean = false,
     val activeBackend: ActiveBackend = ActiveBackend.NONE,
     val stealthModeActive: Boolean = true,
+    val keepAliveBound: Boolean = false,
     val statusMessage: String = "Engine stopped",
     val activeRuleCount: Int = 0,
     val screenOffRuleCount: Int = 0,
@@ -86,6 +87,12 @@ class KeyMapperService : Service() {
     private var pulseWakeLock: PowerManager.WakeLock? = null
     private var isInForegroundMode = false
 
+    private var keepAliveObserverJob: Job? = null
+
+    private enum class KernelClockType { UNKNOWN, MONOTONIC, BOOTTIME }
+    @Volatile
+    private var detectedClockType = KernelClockType.UNKNOWN
+
     override fun onCreate() {
         super.onCreate()
         app = application as KeyForgeApp
@@ -96,6 +103,12 @@ class KeyMapperService : Service() {
 
         triggerEngine = KeyTriggerEngine(serviceScope) { mapping, event, screenWasOff ->
             handleTriggeredMapping(mapping, event, screenWasOff)
+        }
+
+        keepAliveObserverJob = serviceScope.launch {
+            KeepAliveAccessibilityService.isConnected.collect { connected ->
+                _runtimeState.update { it.copy(keepAliveBound = connected) }
+            }
         }
 
         rulesJob = serviceScope.launch {
@@ -116,9 +129,15 @@ class KeyMapperService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                val previousBackend = _runtimeState.value.activeBackend
                 app.settingsStore.setServiceDesiredRunning(false)
                 cancelScheduledRestart()
                 stopListening()
+                if (previousBackend != ActiveBackend.NONE) {
+                    serviceScope.launch {
+                        runCatching { app.privilegeManager.setKeepAliveAccessibility(false, previousBackend) }
+                    }
+                }
                 exitForegroundIfNeeded()
                 stopSelf()
                 return START_NOT_STICKY
@@ -250,13 +269,31 @@ class KeyMapperService : Service() {
             }
 
             val selectedDevices = settings.selectedDevicePaths.filter { EvdevParser.isSafeDevicePath(it) }.toSet()
-            val modeText = if (settings.stealthNoNotification) "Silent background" else "Foreground"
+
+            // Prevent Android Cached Apps Freezer & Doze from freezing ButtonX after 5-10 minutes
+            app.privilegeManager.applyBackgroundExemptions(chosenBackend)
+            if (settings.stealthNoNotification && !KeepAliveAccessibilityService.isConnected.value) {
+                app.privilegeManager.setKeepAliveAccessibility(true, chosenBackend)
+            }
+
+            val isProtected = KeepAliveAccessibilityService.isConnected.value ||
+                KeepAliveAccessibilityService.isEnabledInSettings(this@KeyMapperService) ||
+                powerManager.isIgnoringBatteryOptimizations(packageName) ||
+                !settings.stealthNoNotification
+            val modeText = when {
+                !settings.stealthNoNotification -> "Foreground"
+                isProtected -> "Silent · Anti-Freeze active"
+                else -> "Silent · Enable Anti-Freeze in Engine"
+            }
+            detectedClockType = KernelClockType.UNKNOWN
+
             _runtimeState.update {
                 it.copy(
                     isRunning = true,
                     activeBackend = chosenBackend,
                     stealthModeActive = settings.stealthNoNotification,
-                    statusMessage = "Listening via ${chosenBackend.label} · $modeText · ~0% idle",
+                    keepAliveBound = KeepAliveAccessibilityService.isConnected.value,
+                    statusMessage = "Listening via ${chosenBackend.label} · $modeText",
                     monitoredDevices = selectedDevices.toList(),
                 )
             }
@@ -343,6 +380,12 @@ class KeyMapperService : Service() {
         }
         if (selectedDevices.size > 1 && parsed.devicePath !in selectedDevices) return
 
+        // Discard stale events that sat buffered in an OS pipe while Android froze the process
+        if (isStaleBufferedEvent(parsed.kernelTimestampSec)) {
+            _runtimeState.update { it.copy(lastRawLine = "Discarded stale queued event (${parsed.evdevName})") }
+            return
+        }
+
         val screenOn = powerManager.isInteractive
         if (!screenOn && app.settingsStore.settings.value.shortWakeLockPulse) {
             acquirePulseWakeLock()
@@ -359,9 +402,33 @@ class KeyMapperService : Service() {
         triggerEngine.onKeyEvent(parsed, screenOn)
     }
 
+    private fun isStaleBufferedEvent(kernelTsSec: Double?): Boolean {
+        if (kernelTsSec == null) return false
+        val uptimeSec = SystemClock.uptimeMillis() / 1000.0
+        val boottimeSec = SystemClock.elapsedRealtime() / 1000.0
+
+        if (detectedClockType == KernelClockType.UNKNOWN) {
+            detectedClockType = when {
+                kotlin.math.abs(uptimeSec - kernelTsSec) <= 2.5 -> KernelClockType.MONOTONIC
+                kotlin.math.abs(boottimeSec - kernelTsSec) <= 2.5 -> KernelClockType.BOOTTIME
+                else -> KernelClockType.UNKNOWN
+            }
+            return false
+        }
+
+        val currentClockSec = when (detectedClockType) {
+            KernelClockType.MONOTONIC -> uptimeSec
+            KernelClockType.BOOTTIME -> boottimeSec
+            KernelClockType.UNKNOWN -> return false
+        }
+        val ageSec = currentClockSec - kernelTsSec
+        // Only reject clearly stale events (e.g., > 2.5s old from a frozen pipe) while tolerating minor jitter
+        return ageSec > 2.5 && ageSec < 86400.0
+    }
+
     private fun acquirePulseWakeLock() {
         runCatching {
-            pulseWakeLock?.acquire(3000L)
+            pulseWakeLock?.acquire(3500L)
             _runtimeState.update { it.copy(wakeLocksUsed = it.wakeLocksUsed + 1) }
         }
     }
@@ -371,6 +438,9 @@ class KeyMapperService : Service() {
         event: CapturedKeyEvent,
         screenWasOff: Boolean,
     ) {
+        if (screenWasOff && app.settingsStore.settings.value.shortWakeLockPulse) {
+            acquirePulseWakeLock()
+        }
         val backend = _runtimeState.value.activeBackend
         val settings = app.settingsStore.settings.value
         val result = app.actionExecutor.execute(mapping, backend, settings.globalHaptics)
@@ -416,6 +486,7 @@ class KeyMapperService : Service() {
         if (settings.serviceDesiredRunning && settings.keepAliveOnTaskRemoved) {
             scheduleSilentRestart()
         }
+        keepAliveObserverJob?.cancel()
         rulesJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()

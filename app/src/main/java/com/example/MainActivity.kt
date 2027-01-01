@@ -343,6 +343,7 @@ private fun ButtonXRootApp(
                             onTestRoot = viewModel::testRootAccess,
                             onRequestShizuku = viewModel::requestShizukuPermission,
                             onOpenBatterySettings = viewModel::openBatteryOptimizationSettings,
+                            onEnableAntiFreeze = viewModel::enableAntiFreezeKeepAlive,
                             onToggleLowPowerFilter = viewModel::setLowPowerFilter,
                             onToggleWakeLockPulse = viewModel::setWakeLockPulse,
                             onToggleStartOnBoot = viewModel::setStartOnBoot,
@@ -363,6 +364,7 @@ private fun ButtonXRootApp(
                         AppTab.SETTINGS -> SettingsScreen(
                             settings = settings,
                             isIgnoringBatteryOptimizations = diagnostics.isIgnoringBatteryOptimizations,
+                            isKeepAliveActive = diagnostics.isKeepAliveActive || serviceState.keepAliveBound,
                             updateState = updateState,
                             onThemeModeChange = viewModel::setThemeMode,
                             onToggleStealthMode = viewModel::setStealthNoNotification,
@@ -370,6 +372,7 @@ private fun ButtonXRootApp(
                             onToggleStartOnBoot = viewModel::setStartOnBoot,
                             onToggleAutoCheckUpdates = viewModel::setAutoCheckUpdates,
                             onOpenBatterySettings = viewModel::openBatteryOptimizationSettings,
+                            onEnableAntiFreeze = viewModel::enableAntiFreezeKeepAlive,
                             onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
                             onOpenSource = viewModel::openSourceRepo,
                             onOpenWebsite = viewModel::openCryndalWebsite,

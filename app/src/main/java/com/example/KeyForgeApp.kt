@@ -44,6 +44,12 @@ class KeyForgeApp : Application() {
         settingsStore = SettingsStore(this)
         privilegeManager = PrivilegeManager(this)
         actionExecutor = ActionExecutor(this, privilegeManager)
+
+        if (settingsStore.settings.value.serviceDesiredRunning &&
+            !com.example.service.KeyMapperService.runtimeState.value.isRunning
+        ) {
+            runCatching { com.example.service.KeyMapperService.start(this) }
+        }
     }
 
     fun emitCapturedKey(event: CapturedKeyEvent) {

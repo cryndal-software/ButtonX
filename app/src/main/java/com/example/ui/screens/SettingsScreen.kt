@@ -77,6 +77,7 @@ import java.util.Locale
 fun SettingsScreen(
     settings: EngineSettings,
     isIgnoringBatteryOptimizations: Boolean,
+    isKeepAliveActive: Boolean,
     updateState: UpdateUiState,
     onThemeModeChange: (ThemeMode) -> Unit,
     onToggleStealthMode: (Boolean) -> Unit,
@@ -84,6 +85,7 @@ fun SettingsScreen(
     onToggleStartOnBoot: (Boolean) -> Unit,
     onToggleAutoCheckUpdates: (Boolean) -> Unit,
     onOpenBatterySettings: () -> Unit,
+    onEnableAntiFreeze: () -> Unit,
     onCheckForUpdates: () -> Unit,
     onOpenSource: () -> Unit,
     onOpenWebsite: () -> Unit,
@@ -218,6 +220,64 @@ fun SettingsScreen(
                                 shape = RoundedCornerShape(10.dp),
                             ) {
                                 Text("Open")
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isKeepAliveActive) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                        } else {
+                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (isKeepAliveActive) MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                            else MaterialTheme.colorScheme.secondary.copy(alpha = 0.4f),
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.NotificationsOff,
+                                contentDescription = null,
+                                tint = if (isKeepAliveActive) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isKeepAliveActive) "Anti-Freeze Keep-Alive active"
+                                    else "Enable Anti-Freeze Keep-Alive",
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                                Text(
+                                    text = "Stops Android from freezing ButtonX in background without any notification.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (!isKeepAliveActive) {
+                                Button(
+                                    onClick = onEnableAntiFreeze,
+                                    modifier = Modifier.height(48.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Text("Enable")
+                                }
+                            } else {
+                                MonoBadge(
+                                    text = "ACTIVE",
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.primary,
+                                )
                             }
                         }
                     }
